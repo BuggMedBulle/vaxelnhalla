@@ -63,7 +63,7 @@ export default function Chat({ session }) {
       if (meIsMember && list.length === 0) {
         const { data: created } = await supabase
           .from('tracks')
-          .insert({ title: DEFAULT_TRACK, emoji: '💬' })
+          .insert({ title: DEFAULT_TRACK })
           .select()
           .single()
         if (created) list = [created]
@@ -279,10 +279,14 @@ export default function Chat({ session }) {
     const dy = t.clientY - start.y
     const fast = Date.now() - start.time < 600
     if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.5 || !fast) return
-    const i = tabOrder.findIndex((x) => x.id === active.id)
-    const next = dx < 0 ? tabOrder[i + 1] : tabOrder[i - 1]
+    step(dx < 0 ? 1 : -1)
+  }
+
+  function step(dir) {
+    const i = tabOrder.findIndex((x) => x.id === active?.id)
+    const next = tabOrder[i + dir]
     if (!next) return
-    setSlide(dx < 0 ? 'from-right' : 'from-left')
+    setSlide(dir > 0 ? 'from-right' : 'from-left')
     selectTrack(next.id)
   }
 
@@ -305,22 +309,13 @@ export default function Chat({ session }) {
 
   return (
     <div className="app">
-      <header className="topbar">
-        <div className="logo">
-          <span className="logo-mark" />
-          <h1>Spår</h1>
-          <span className="muted small">med {other?.display_name || '…'}</span>
-        </div>
-        <button className="ghost small" onClick={() => supabase.auth.signOut()}>
-          Logga ut
-        </button>
-      </header>
-
-      <TrackTabs
-        openTracks={openTracks}
+      <Header
+        otherName={other?.display_name}
+        tabOrder={tabOrder}
         archivedTracks={archivedTracks}
         active={active}
         unread={unread}
+        onStep={step}
         onSelect={selectTrack}
         onCreate={createTrack}
         onUpdate={updateTrack}
@@ -382,89 +377,133 @@ function useOutsideClose(open, close) {
   return ref
 }
 
-function TrackTabs({ openTracks, archivedTracks, active, unread, onSelect, onCreate, onUpdate }) {
+function Header({ otherName, tabOrder, archivedTracks, active, unread, onStep, onSelect, onCreate, onUpdate }) {
   const [menu, setMenu] = useState(null) // null | 'track' | 'new' | 'archived'
   const [renaming, setRenaming] = useState(false)
   const closeMenu = useCallback(() => setMenu(null), [])
   const menuRef = useOutsideClose(menu !== null, closeMenu)
-  const scrollRef = useRef(null)
 
-  // Visa alltid aktiv flik, även om den är avslutad
-  const tabs = active?.archived ? [...openTracks, active] : openTracks
-  const archivedUnread = archivedTracks.reduce((n, t) => n + (unread[t.id] || 0), 0)
-
-  useEffect(() => {
-    const el = scrollRef.current?.querySelector('.tab.active')
-    el?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' })
-  }, [active?.id])
+  const i = tabOrder.findIndex((t) => t.id === active?.id)
+  const prev = i > 0 ? tabOrder[i - 1] : null
+  const next = i >= 0 && i < tabOrder.length - 1 ? tabOrder[i + 1] : null
+  const unreadBefore = tabOrder.slice(0, Math.max(i, 0)).some((t) => unread[t.id])
+  const unreadAfter = tabOrder.slice(i + 1).some((t) => unread[t.id])
+  const archivedUnread = archivedTracks.some((t) => unread[t.id])
 
   useEffect(() => {
     setRenaming(false)
+    setMenu((m) => (m === 'track' ? null : m))
   }, [active?.id])
 
-  return (
-    <div className="tabbar" ref={menuRef}>
-      <nav className="tabs" ref={scrollRef} role="tablist">
-        {tabs.map((t) => {
-          const isActive = t.id === active?.id
-          if (isActive && renaming) {
-            return (
-              <RenameTab
-                key={t.id}
-                track={t}
-                onDone={(title) => {
-                  if (title && title !== t.title) onUpdate(t.id, { title })
-                  setRenaming(false)
-                }}
-              />
-            )
-          }
-          return (
-            <div
-              key={t.id}
-              className={`tab ${isActive ? 'active' : ''} ${unread[t.id] ? 'has-unread' : ''} ${t.archived ? 'archived' : ''}`}
-            >
-              <button
-                className="tab-main"
-                role="tab"
-                aria-selected={isActive}
-                onClick={() => (isActive ? setMenu(menu === 'track' ? null : 'track') : onSelect(t.id))}
-                onDoubleClick={() => isActive && setRenaming(true)}
-                title={t.title}
-              >
-                {t.emoji && <span className="tab-emoji">{t.emoji}</span>}
-                <span className="tab-title">{t.title}</span>
-                {unread[t.id] ? <span className="badge">{unread[t.id]}</span> : null}
-                {isActive && <span className="tab-caret">▾</span>}
-              </button>
-            </div>
-          )
-        })}
-      </nav>
+  const toggle = (name) => setMenu((m) => (m === name ? null : name))
 
-      <div className="tab-actions">
-        <button
-          className={`tab-icon ${menu === 'new' ? 'on' : ''}`}
-          onClick={() => setMenu(menu === 'new' ? null : 'new')}
-          title="Nytt spår"
-          aria-label="Nytt spår"
-        >
-          +
-        </button>
-        {archivedTracks.length > 0 && (
+  return (
+    <div className="header" ref={menuRef}>
+      <header className="topbar">
+        <div className="logo">
+          <span className="logo-mark" />
+          <h1>Spår</h1>
+          {otherName && <span className="muted small">med {otherName}</span>}
+        </div>
+        <div className="topbar-actions">
           <button
-            className={`tab-icon ${menu === 'archived' ? 'on' : ''}`}
-            onClick={() => setMenu(menu === 'archived' ? null : 'archived')}
-            title="Avslutade spår"
-            aria-label="Avslutade spår"
+            className={`icon-btn ${menu === 'new' ? 'on' : ''}`}
+            onClick={() => toggle('new')}
+            title="Nytt spår"
+            aria-label="Nytt spår"
           >
-            ⋯{archivedUnread > 0 && <span className="dot" />}
+            +
           </button>
-        )}
-      </div>
+          {archivedTracks.length > 0 && (
+            <button
+              className={`icon-btn ${menu === 'archived' ? 'on' : ''}`}
+              onClick={() => toggle('archived')}
+              title="Avslutade spår"
+              aria-label="Avslutade spår"
+            >
+              ⋯{archivedUnread && <span className="dot" />}
+            </button>
+          )}
+          <button className="ghost small" onClick={() => supabase.auth.signOut()}>
+            Logga ut
+          </button>
+        </div>
+      </header>
+
+      {active && (
+        <nav className="switcher" aria-label="Spår">
+          <div className="side left">
+            {prev && (
+              <button onClick={() => onStep(-1)} title={prev.title}>
+                <span className="chev">‹</span>
+                <span className="side-title">{prev.title}</span>
+                {unreadBefore && <span className="dot" />}
+              </button>
+            )}
+          </div>
+
+          <div className="current">
+            {renaming ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  e.currentTarget.querySelector('input').blur()
+                }}
+              >
+                <input
+                  autoFocus
+                  defaultValue={active.title}
+                  maxLength={80}
+                  onBlur={(e) => {
+                    const t = e.target.value.trim()
+                    if (t && t !== active.title) onUpdate(active.id, { title: t })
+                    setRenaming(false)
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.target.value = active.title
+                      e.target.blur()
+                    }
+                  }}
+                />
+              </form>
+            ) : (
+              <button
+                key={active.id}
+                className={`current-title ${active.archived ? 'archived' : ''}`}
+                onClick={() => toggle('track')}
+                onDoubleClick={() => setRenaming(true)}
+                title="Spårmeny"
+              >
+                {active.title}
+              </button>
+            )}
+            {tabOrder.length > 1 && (
+              <div className="dots" aria-hidden="true">
+                {tabOrder.map((t) => (
+                  <span
+                    key={t.id}
+                    className={`${t.id === active.id ? 'on' : ''} ${unread[t.id] ? 'unread' : ''}`}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="side right">
+            {next && (
+              <button onClick={() => onStep(1)} title={next.title}>
+                {unreadAfter && <span className="dot" />}
+                <span className="side-title">{next.title}</span>
+                <span className="chev">›</span>
+              </button>
+            )}
+          </div>
+        </nav>
+      )}
 
       {menu === 'track' && active && (
-        <div className="popover popover-left">
+        <div className="popover popover-center">
           <button
             onClick={() => {
               setMenu(null)
@@ -506,10 +545,7 @@ function TrackTabs({ openTracks, archivedTracks, active, unread, onSelect, onCre
                 onSelect(t.id)
               }}
             >
-              <span>
-                {t.emoji ? `${t.emoji} ` : ''}
-                {t.title}
-              </span>
+              <span>{t.title}</span>
               {unread[t.id] ? <span className="badge">{unread[t.id]}</span> : null}
             </button>
           ))}
@@ -519,60 +555,25 @@ function TrackTabs({ openTracks, archivedTracks, active, unread, onSelect, onCre
   )
 }
 
-function RenameTab({ track, onDone }) {
-  const [title, setTitle] = useState(track.title)
-  return (
-    <form
-      className="tab active renaming"
-      onSubmit={(e) => {
-        e.preventDefault()
-        onDone(title.trim())
-      }}
-    >
-      {track.emoji && <span className="tab-emoji">{track.emoji}</span>}
-      <input
-        autoFocus
-        value={title}
-        maxLength={80}
-        size={Math.max(6, title.length)}
-        onChange={(e) => setTitle(e.target.value)}
-        onBlur={() => onDone(title.trim())}
-        onKeyDown={(e) => e.key === 'Escape' && onDone(track.title)}
-      />
-    </form>
-  )
-}
-
 function NewTrackForm({ onCreate }) {
   const [title, setTitle] = useState('')
-  const [emoji, setEmoji] = useState('')
 
   function submit(e) {
     e.preventDefault()
     const t = title.trim()
-    if (t) onCreate(t, emoji.trim())
+    if (t) onCreate(t)
   }
 
   return (
     <form className="new-track-form" onSubmit={submit}>
       <div className="popover-label">Nytt spår</div>
-      <div className="row">
-        <input
-          className="emoji-input"
-          value={emoji}
-          onChange={(e) => setEmoji(e.target.value)}
-          placeholder="🙂"
-          maxLength={4}
-          aria-label="Emoji"
-        />
-        <input
-          autoFocus
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          placeholder="T.ex. Semesterresan"
-          maxLength={80}
-        />
-      </div>
+      <input
+        autoFocus
+        value={title}
+        onChange={(e) => setTitle(e.target.value)}
+        placeholder="T.ex. Semesterresan"
+        maxLength={80}
+      />
       <button className="primary" type="submit" disabled={!title.trim()}>
         Skapa spår
       </button>
@@ -670,7 +671,6 @@ function Message({ msg, mine, grouped, name, tracks, onMove, onDelete }) {
               </option>
               {tracks.map((t) => (
                 <option key={t.id} value={t.id}>
-                  {t.emoji ? `${t.emoji} ` : ''}
                   {t.title}
                 </option>
               ))}
