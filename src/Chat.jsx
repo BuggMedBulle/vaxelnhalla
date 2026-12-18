@@ -18,14 +18,6 @@ function formatDay(iso) {
   return d.toLocaleDateString('sv-SE', { weekday: 'long', day: 'numeric', month: 'long' })
 }
 
-function relative(iso) {
-  const diff = (Date.now() - new Date(iso).getTime()) / 1000
-  if (diff < 60) return 'nyss'
-  if (diff < 3600) return `${Math.floor(diff / 60)} min`
-  if (diff < 86400) return `${Math.floor(diff / 3600)} h`
-  return new Date(iso).toLocaleDateString('sv-SE', { day: 'numeric', month: 'short' })
-}
-
 export default function Chat({ session }) {
   const me = session.user
   const myEmail = me.email.toLowerCase()
@@ -37,8 +29,6 @@ export default function Chat({ session }) {
   const [activeId, setActiveId] = useState(() => localStorage.getItem('spar.active') || null)
   const [messages, setMessages] = useState([])
   const [loadingMessages, setLoadingMessages] = useState(false)
-  const [mobileView, setMobileView] = useState('list') // list | chat
-  const [showArchived, setShowArchived] = useState(false)
 
   const activeIdRef = useRef(activeId)
   activeIdRef.current = activeId
@@ -252,7 +242,6 @@ export default function Chat({ session }) {
 
   function selectTrack(id) {
     setActiveId(id)
-    setMobileView('chat')
   }
 
   function alertError(error) {
@@ -261,13 +250,41 @@ export default function Chat({ session }) {
   }
 
   // ---------- Rendering ----------
-  const sortedTracks = useMemo(
-    () => [...tracks].sort((a, b) => b.last_message_at.localeCompare(a.last_message_at)),
+  // Flikarna ligger i en stabil ordning (skapelseordning) så att de inte hoppar runt.
+  const orderedTracks = useMemo(
+    () => [...tracks].sort((a, b) => a.created_at.localeCompare(b.created_at)),
     [tracks],
   )
-  const openTracks = sortedTracks.filter((t) => !t.archived)
-  const archivedTracks = sortedTracks.filter((t) => t.archived)
+  const openTracks = orderedTracks.filter((t) => !t.archived)
+  const archivedTracks = orderedTracks.filter((t) => t.archived)
   const active = tracks.find((t) => t.id === activeId)
+  const tabOrder = active?.archived ? [...openTracks, active] : openTracks
+
+  // ---------- Svep mellan spår (mobil) ----------
+  const touch = useRef(null)
+  const [slide, setSlide] = useState(null) // 'from-right' | 'from-left' | null
+
+  function onTouchStart(e) {
+    if (e.touches.length !== 1) return
+    const t = e.touches[0]
+    touch.current = { x: t.clientX, y: t.clientY, time: Date.now() }
+  }
+
+  function onTouchEnd(e) {
+    const start = touch.current
+    touch.current = null
+    if (!start || !active) return
+    const t = e.changedTouches[0]
+    const dx = t.clientX - start.x
+    const dy = t.clientY - start.y
+    const fast = Date.now() - start.time < 600
+    if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.5 || !fast) return
+    const i = tabOrder.findIndex((x) => x.id === active.id)
+    const next = dx < 0 ? tabOrder[i + 1] : tabOrder[i - 1]
+    if (!next) return
+    setSlide(dx < 0 ? 'from-right' : 'from-left')
+    selectTrack(next.id)
+  }
 
   if (members === null) return <div className="center-screen muted">Laddar…</div>
 
@@ -287,62 +304,44 @@ export default function Chat({ session }) {
   }
 
   return (
-    <div className={`app view-${mobileView}`}>
-      <aside className="sidebar">
-        <header className="sidebar-header">
-          <div className="logo">
-            <span className="logo-mark" />
-            <div>
-              <h1>Spår</h1>
-              <div className="muted small">med {other?.display_name || '…'}</div>
-            </div>
-          </div>
-          <button className="ghost small" onClick={() => supabase.auth.signOut()} title="Logga ut">
-            Logga ut
-          </button>
-        </header>
+    <div className="app">
+      <header className="topbar">
+        <div className="logo">
+          <span className="logo-mark" />
+          <h1>Spår</h1>
+          <span className="muted small">med {other?.display_name || '…'}</span>
+        </div>
+        <button className="ghost small" onClick={() => supabase.auth.signOut()}>
+          Logga ut
+        </button>
+      </header>
 
-        <NewTrack onCreate={createTrack} />
+      <TrackTabs
+        openTracks={openTracks}
+        archivedTracks={archivedTracks}
+        active={active}
+        unread={unread}
+        onSelect={selectTrack}
+        onCreate={createTrack}
+        onUpdate={updateTrack}
+      />
 
-        <nav className="track-list">
-          {openTracks.map((t) => (
-            <TrackItem
-              key={t.id}
-              track={t}
-              active={t.id === activeId}
-              unread={unread[t.id]}
-              onClick={() => selectTrack(t.id)}
-            />
-          ))}
-          {archivedTracks.length > 0 && (
-            <>
-              <button className="archived-toggle" onClick={() => setShowArchived((s) => !s)}>
-                {showArchived ? '▾' : '▸'} Avslutade spår ({archivedTracks.length})
-              </button>
-              {showArchived &&
-                archivedTracks.map((t) => (
-                  <TrackItem
-                    key={t.id}
-                    track={t}
-                    active={t.id === activeId}
-                    unread={unread[t.id]}
-                    onClick={() => selectTrack(t.id)}
-                  />
-                ))}
-            </>
-          )}
-        </nav>
-      </aside>
-
-      <main className="conversation">
+      <main
+        className={`conversation ${slide ? 'slide-' + slide : ''}`}
+        onTouchStart={onTouchStart}
+        onTouchEnd={onTouchEnd}
+        onAnimationEnd={() => setSlide(null)}
+      >
         {active ? (
           <>
-            <TrackHeader
-              track={active}
-              onBack={() => setMobileView('list')}
-              onUpdate={(patch) => updateTrack(active.id, patch)}
-              backUnread={totalUnread - (unread[active.id] || 0)}
-            />
+            {active.archived && (
+              <div className="archived-banner">
+                Det här spåret är avslutat.{' '}
+                <button className="link" onClick={() => updateTrack(active.id, { archived: false })}>
+                  Öppna igen
+                </button>
+              </div>
+            )}
             <MessageList
               messages={messages}
               loading={loadingMessages}
@@ -362,106 +361,222 @@ export default function Chat({ session }) {
   )
 }
 
-function TrackItem({ track, active, unread, onClick }) {
+// Stänger en meny när man klickar utanför den.
+function useOutsideClose(open, close) {
+  const ref = useRef(null)
+  useEffect(() => {
+    if (!open) return
+    function onDown(e) {
+      if (ref.current && !ref.current.contains(e.target)) close()
+    }
+    function onKey(e) {
+      if (e.key === 'Escape') close()
+    }
+    document.addEventListener('pointerdown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [open, close])
+  return ref
+}
+
+function TrackTabs({ openTracks, archivedTracks, active, unread, onSelect, onCreate, onUpdate }) {
+  const [menu, setMenu] = useState(null) // null | 'track' | 'new' | 'archived'
+  const [renaming, setRenaming] = useState(false)
+  const closeMenu = useCallback(() => setMenu(null), [])
+  const menuRef = useOutsideClose(menu !== null, closeMenu)
+  const scrollRef = useRef(null)
+
+  // Visa alltid aktiv flik, även om den är avslutad
+  const tabs = active?.archived ? [...openTracks, active] : openTracks
+  const archivedUnread = archivedTracks.reduce((n, t) => n + (unread[t.id] || 0), 0)
+
+  useEffect(() => {
+    const el = scrollRef.current?.querySelector('.tab.active')
+    el?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' })
+  }, [active?.id])
+
+  useEffect(() => {
+    setRenaming(false)
+  }, [active?.id])
+
   return (
-    <button className={`track-item ${active ? 'active' : ''} ${unread ? 'has-unread' : ''}`} onClick={onClick}>
-      <span className="track-emoji">{track.emoji || '#'}</span>
-      <span className="track-title">{track.title}</span>
-      <span className="track-meta">
-        {unread ? <span className="badge">{unread}</span> : <span className="muted small">{relative(track.last_message_at)}</span>}
-      </span>
-    </button>
+    <div className="tabbar" ref={menuRef}>
+      <nav className="tabs" ref={scrollRef} role="tablist">
+        {tabs.map((t) => {
+          const isActive = t.id === active?.id
+          if (isActive && renaming) {
+            return (
+              <RenameTab
+                key={t.id}
+                track={t}
+                onDone={(title) => {
+                  if (title && title !== t.title) onUpdate(t.id, { title })
+                  setRenaming(false)
+                }}
+              />
+            )
+          }
+          return (
+            <div
+              key={t.id}
+              className={`tab ${isActive ? 'active' : ''} ${unread[t.id] ? 'has-unread' : ''} ${t.archived ? 'archived' : ''}`}
+            >
+              <button
+                className="tab-main"
+                role="tab"
+                aria-selected={isActive}
+                onClick={() => (isActive ? setMenu(menu === 'track' ? null : 'track') : onSelect(t.id))}
+                onDoubleClick={() => isActive && setRenaming(true)}
+                title={t.title}
+              >
+                {t.emoji && <span className="tab-emoji">{t.emoji}</span>}
+                <span className="tab-title">{t.title}</span>
+                {unread[t.id] ? <span className="badge">{unread[t.id]}</span> : null}
+                {isActive && <span className="tab-caret">▾</span>}
+              </button>
+            </div>
+          )
+        })}
+      </nav>
+
+      <div className="tab-actions">
+        <button
+          className={`tab-icon ${menu === 'new' ? 'on' : ''}`}
+          onClick={() => setMenu(menu === 'new' ? null : 'new')}
+          title="Nytt spår"
+          aria-label="Nytt spår"
+        >
+          +
+        </button>
+        {archivedTracks.length > 0 && (
+          <button
+            className={`tab-icon ${menu === 'archived' ? 'on' : ''}`}
+            onClick={() => setMenu(menu === 'archived' ? null : 'archived')}
+            title="Avslutade spår"
+            aria-label="Avslutade spår"
+          >
+            ⋯{archivedUnread > 0 && <span className="dot" />}
+          </button>
+        )}
+      </div>
+
+      {menu === 'track' && active && (
+        <div className="popover popover-left">
+          <button
+            onClick={() => {
+              setMenu(null)
+              setRenaming(true)
+            }}
+          >
+            Byt namn
+          </button>
+          <button
+            onClick={() => {
+              setMenu(null)
+              onUpdate(active.id, { archived: !active.archived })
+            }}
+          >
+            {active.archived ? 'Öppna spåret igen' : 'Avsluta spåret'}
+          </button>
+        </div>
+      )}
+
+      {menu === 'new' && (
+        <div className="popover popover-right">
+          <NewTrackForm
+            onCreate={(title, emoji) => {
+              setMenu(null)
+              onCreate(title, emoji)
+            }}
+          />
+        </div>
+      )}
+
+      {menu === 'archived' && (
+        <div className="popover popover-right">
+          <div className="popover-label">Avslutade spår</div>
+          {archivedTracks.map((t) => (
+            <button
+              key={t.id}
+              onClick={() => {
+                setMenu(null)
+                onSelect(t.id)
+              }}
+            >
+              <span>
+                {t.emoji ? `${t.emoji} ` : ''}
+                {t.title}
+              </span>
+              {unread[t.id] ? <span className="badge">{unread[t.id]}</span> : null}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
   )
 }
 
-function NewTrack({ onCreate }) {
-  const [open, setOpen] = useState(false)
+function RenameTab({ track, onDone }) {
+  const [title, setTitle] = useState(track.title)
+  return (
+    <form
+      className="tab active renaming"
+      onSubmit={(e) => {
+        e.preventDefault()
+        onDone(title.trim())
+      }}
+    >
+      {track.emoji && <span className="tab-emoji">{track.emoji}</span>}
+      <input
+        autoFocus
+        value={title}
+        maxLength={80}
+        size={Math.max(6, title.length)}
+        onChange={(e) => setTitle(e.target.value)}
+        onBlur={() => onDone(title.trim())}
+        onKeyDown={(e) => e.key === 'Escape' && onDone(track.title)}
+      />
+    </form>
+  )
+}
+
+function NewTrackForm({ onCreate }) {
   const [title, setTitle] = useState('')
   const [emoji, setEmoji] = useState('')
 
   function submit(e) {
     e.preventDefault()
     const t = title.trim()
-    if (!t) return
-    onCreate(t, emoji.trim())
-    setTitle('')
-    setEmoji('')
-    setOpen(false)
+    if (t) onCreate(t, emoji.trim())
   }
 
-  if (!open) {
-    return (
-      <button className="new-track-btn" onClick={() => setOpen(true)}>
-        + Nytt spår
-      </button>
-    )
-  }
   return (
     <form className="new-track-form" onSubmit={submit}>
-      <input
-        className="emoji-input"
-        value={emoji}
-        onChange={(e) => setEmoji(e.target.value)}
-        placeholder="🙂"
-        maxLength={4}
-        aria-label="Emoji"
-      />
-      <input
-        autoFocus
-        value={title}
-        onChange={(e) => setTitle(e.target.value)}
-        placeholder="T.ex. Semesterresan"
-        maxLength={80}
-        onKeyDown={(e) => e.key === 'Escape' && setOpen(false)}
-      />
-      <button className="primary" type="submit">
-        Skapa
+      <div className="popover-label">Nytt spår</div>
+      <div className="row">
+        <input
+          className="emoji-input"
+          value={emoji}
+          onChange={(e) => setEmoji(e.target.value)}
+          placeholder="🙂"
+          maxLength={4}
+          aria-label="Emoji"
+        />
+        <input
+          autoFocus
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          placeholder="T.ex. Semesterresan"
+          maxLength={80}
+        />
+      </div>
+      <button className="primary" type="submit" disabled={!title.trim()}>
+        Skapa spår
       </button>
     </form>
-  )
-}
-
-function TrackHeader({ track, onBack, onUpdate, backUnread }) {
-  const [editing, setEditing] = useState(false)
-  const [title, setTitle] = useState(track.title)
-
-  useEffect(() => {
-    setTitle(track.title)
-    setEditing(false)
-  }, [track.id, track.title])
-
-  function save(e) {
-    e.preventDefault()
-    const t = title.trim()
-    if (t && t !== track.title) onUpdate({ title: t })
-    setEditing(false)
-  }
-
-  return (
-    <header className="track-header">
-      <button className="ghost back-btn" onClick={onBack} aria-label="Tillbaka">
-        ‹{backUnread > 0 && <span className="badge">{backUnread}</span>}
-      </button>
-      <span className="track-emoji large">{track.emoji || '#'}</span>
-      {editing ? (
-        <form onSubmit={save} className="rename-form">
-          <input autoFocus value={title} onChange={(e) => setTitle(e.target.value)} onBlur={save} maxLength={80} />
-        </form>
-      ) : (
-        <h2 onDoubleClick={() => setEditing(true)} title="Dubbelklicka för att byta namn">
-          {track.title}
-          {track.archived && <span className="pill">avslutat</span>}
-        </h2>
-      )}
-      <div className="header-actions">
-        <button className="ghost small" onClick={() => setEditing(true)}>
-          Byt namn
-        </button>
-        <button className="ghost small" onClick={() => onUpdate({ archived: !track.archived })}>
-          {track.archived ? 'Öppna igen' : 'Avsluta spår'}
-        </button>
-      </div>
-    </header>
   )
 }
 
