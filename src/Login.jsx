@@ -27,7 +27,7 @@ export default function Login() {
       <form className="card" onSubmit={submit}>
         <div className="logo">
           <span className="logo-mark" />
-          <h1>Spår</h1>
+          <h1>Växeln hallå</h1>
         </div>
         <p className="muted">En chatt där ni kan ha flera samtal igång samtidigt.</p>
         {status === 'sent' ? (

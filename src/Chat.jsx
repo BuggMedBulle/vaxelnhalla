@@ -278,7 +278,7 @@ export default function Chat({ session }) {
   // Titel i webbläsarfliken visar totala olästa
   const totalUnread = Object.values(unread).reduce((a, b) => a + b, 0)
   useEffect(() => {
-    document.title = totalUnread ? `(${totalUnread}) Spår` : 'Spår'
+    document.title = totalUnread ? `(${totalUnread}) Växeln hallå` : 'Växeln hallå'
   }, [totalUnread])
 
   // ---------- Åtgärder ----------
@@ -410,7 +410,7 @@ export default function Chat({ session }) {
         <header className="sidebar-header">
           <div className="logo">
             <span className="logo-mark" />
-            <h1>Spår</h1>
+            <h1>Växeln hallå</h1>
           </div>
           <button className="ghost small" onClick={() => supabase.auth.signOut()}>
             Logga ut

@@ -17,7 +17,7 @@ export default function App() {
     return (
       <div className="center-screen">
         <div className="card">
-          <h1>Spår</h1>
+          <h1>Växeln hallå</h1>
           <p>
             Supabase är inte konfigurerat. Sätt <code>VITE_SUPABASE_URL</code> och{' '}
             <code>VITE_SUPABASE_ANON_KEY</code> (se README).
