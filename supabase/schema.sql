@@ -118,6 +118,14 @@ drop policy if exists "reads own" on public.track_reads;
 create policy "reads own" on public.track_reads
   for all using (user_id = auth.uid()) with check (user_id = auth.uid());
 
+-- Ge inloggade användare åtkomst via API:t (RLS ovan styr vad de faktiskt ser).
+grant usage on schema public to authenticated;
+grant select on public.members to authenticated;
+grant select, insert, update on public.tracks to authenticated;
+grant select, insert, delete on public.messages to authenticated;
+grant select, insert, update, delete on public.track_reads to authenticated;
+grant execute on function public.is_member() to authenticated;
+
 -- Bara spårets track_id får ändras på ett meddelande, inte texten eller avsändaren.
 revoke update on public.messages from authenticated;
 grant update (track_id) on public.messages to authenticated;
