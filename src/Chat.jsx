@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { supabase } from './supabase.js'
 
-const DEFAULT_TRACK = 'Allmänt'
 const MESSAGE_LIMIT = 300
 
 function formatTime(iso) {
@@ -18,60 +17,82 @@ function formatDay(iso) {
   return d.toLocaleDateString('sv-SE', { weekday: 'long', day: 'numeric', month: 'long' })
 }
 
+function loadJSON(key, fallback) {
+  try {
+    return JSON.parse(localStorage.getItem(key)) ?? fallback
+  } catch {
+    return fallback
+  }
+}
+
+function saveJSON(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value))
+  } catch {
+    /* ignorera */
+  }
+}
+
+function partnerOf(conv, myEmail) {
+  return conv.member_a === myEmail ? conv.member_b : conv.member_a
+}
+
 export default function Chat({ session }) {
   const me = session.user
   const myEmail = me.email.toLowerCase()
 
   const [members, setMembers] = useState(null) // null = laddar
-  const [tracks, setTracks] = useState([])
-  const [, setReads] = useState({}) // track_id -> last_read_at
+  const [conversations, setConversations] = useState([])
+  const [tracks, setTracks] = useState([]) // alla spår i alla mina chattar
   const [unread, setUnread] = useState({}) // track_id -> antal
-  const [activeId, setActiveId] = useState(() => localStorage.getItem('spar.active') || null)
+  const [person, setPerson] = useState(() => localStorage.getItem('spar.person') || null)
+  const [activeId, setActiveId] = useState(null) // aktivt spår
   const [messages, setMessages] = useState([])
   const [loadingMessages, setLoadingMessages] = useState(false)
+  const [mobileView, setMobileView] = useState(() => (localStorage.getItem('spar.person') ? 'chat' : 'list'))
+  const [opening, setOpening] = useState(false)
 
   const activeIdRef = useRef(activeId)
   activeIdRef.current = activeId
 
   const nameFor = useCallback(
-    (email) => {
-      const m = members?.find((x) => x.email.toLowerCase() === (email || '').toLowerCase())
-      return m?.display_name || email
-    },
+    (email) => members?.find((x) => x.email === (email || '').toLowerCase())?.display_name || email,
     [members],
   )
 
-  const isMember = members?.some((m) => m.email.toLowerCase() === myEmail)
-  const other = members?.find((m) => m.email.toLowerCase() !== myEmail)
+  const isMember = members?.some((m) => m.email === myEmail)
+  const conv = conversations.find((c) => partnerOf(c, myEmail) === person) || null
+
+  const fetchConversations = useCallback(async () => {
+    const { data } = await supabase.from('conversations').select('*')
+    setConversations(data || [])
+    return data || []
+  }, [])
 
   // ---------- Initial laddning ----------
   useEffect(() => {
     let cancelled = false
     async function load() {
-      const [{ data: mem }, { data: tr }, { data: rd }] = await Promise.all([
-        supabase.from('members').select('*'),
-        supabase.from('tracks').select('*').order('last_message_at', { ascending: false }),
+      const [{ data: mem }, { data: cv }, { data: tr }, { data: rd }] = await Promise.all([
+        supabase.from('members').select('*').order('display_name'),
+        supabase.from('conversations').select('*'),
+        supabase.from('tracks').select('*'),
         supabase.from('track_reads').select('*'),
       ])
       if (cancelled) return
       setMembers(mem || [])
-      const readMap = Object.fromEntries((rd || []).map((r) => [r.track_id, r.last_read_at]))
-      setReads(readMap)
-
-      let list = tr || []
-      const meIsMember = (mem || []).some((m) => m.email.toLowerCase() === myEmail)
-      if (meIsMember && list.length === 0) {
-        const { data: created } = await supabase
-          .from('tracks')
-          .insert({ title: DEFAULT_TRACK })
-          .select()
-          .single()
-        if (created) list = [created]
-      }
+      setConversations(cv || [])
+      const list = tr || []
       setTracks(list)
-      setActiveId((cur) => (cur && list.some((t) => t.id === cur) ? cur : list[0]?.id || null))
+      setPerson((p) => {
+        const others = (mem || []).filter((m) => m.email !== myEmail)
+        if (p && others.some((m) => m.email === p)) return p
+        if (others.length === 1) return others[0].email
+        return null
+      })
 
       // Räkna olästa för spår med nyare aktivitet än senaste läsning
+      const readMap = Object.fromEntries((rd || []).map((r) => [r.track_id, r.last_read_at]))
       const counts = {}
       await Promise.all(
         list.map(async (t) => {
@@ -95,11 +116,63 @@ export default function Chat({ session }) {
     }
   }, [me.id, myEmail])
 
+  // ---------- Öppna chatten med vald person ----------
+  useEffect(() => {
+    if (!person || members === null) return
+    localStorage.setItem('spar.person', person)
+    if (conv) return
+    let cancelled = false
+    setOpening(true)
+    supabase.rpc('open_conversation', { other_email: person }).then(async ({ data, error }) => {
+      if (cancelled) return
+      if (error) {
+        console.error(error)
+        setOpening(false)
+        return
+      }
+      const { data: tr } = await supabase.from('tracks').select('*').eq('conversation_id', data.id)
+      if (cancelled) return
+      setConversations((cs) => (cs.some((c) => c.id === data.id) ? cs : [...cs, data]))
+      setTracks((ts) => [...ts.filter((t) => t.conversation_id !== data.id), ...(tr || [])])
+      setOpening(false)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [person, conv, members])
+
+  // Spår i aktiv chatt, i stabil ordning
+  const convTracks = useMemo(
+    () =>
+      tracks
+        .filter((t) => t.conversation_id === conv?.id)
+        .sort((a, b) => a.created_at.localeCompare(b.created_at)),
+    [tracks, conv?.id],
+  )
+  const openTracks = convTracks.filter((t) => !t.archived)
+  const archivedTracks = convTracks.filter((t) => t.archived)
+
+  // Välj spår när chatten byts: senast använda spåret i den chatten, annars det första
+  useEffect(() => {
+    if (!conv) {
+      setActiveId(null)
+      return
+    }
+    setActiveId((cur) => {
+      if (cur && convTracks.some((t) => t.id === cur)) return cur
+      const remembered = loadJSON('spar.tracks', {})[conv.id]
+      if (remembered && convTracks.some((t) => t.id === remembered)) return remembered
+      return (openTracks[0] || convTracks[0])?.id || null
+    })
+  }, [conv, convTracks, openTracks])
+
+  const active = convTracks.find((t) => t.id === activeId)
+  const tabOrder = active?.archived ? [...openTracks, active] : openTracks
+
   // ---------- Markera som läst ----------
   const markRead = useCallback(async (trackId) => {
     if (!trackId) return
     const now = new Date().toISOString()
-    setReads((r) => ({ ...r, [trackId]: now }))
     setUnread((u) => {
       if (!u[trackId]) return u
       const next = { ...u }
@@ -111,8 +184,10 @@ export default function Chat({ session }) {
 
   // ---------- Meddelanden i aktivt spår ----------
   useEffect(() => {
-    if (!activeId) return
-    localStorage.setItem('spar.active', activeId)
+    if (!activeId) {
+      setMessages([])
+      return
+    }
     let cancelled = false
     setLoadingMessages(true)
     supabase
@@ -132,38 +207,42 @@ export default function Chat({ session }) {
     }
   }, [activeId, markRead])
 
+  // Kom ihåg senaste spåret per chatt
+  useEffect(() => {
+    if (!conv || !activeId) return
+    saveJSON('spar.tracks', { ...loadJSON('spar.tracks', {}), [conv.id]: activeId })
+  }, [conv, activeId])
+
   // ---------- Realtid ----------
   useEffect(() => {
     const channel = supabase
       .channel('spar')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'messages' }, (payload) => {
-        const active = activeIdRef.current
+        const current = activeIdRef.current
         const visible = document.visibilityState === 'visible'
         if (payload.eventType === 'INSERT') {
           const msg = payload.new
           setTracks((ts) =>
             ts.map((t) => (t.id === msg.track_id ? { ...t, last_message_at: msg.created_at } : t)),
           )
-          if (msg.track_id === active) {
+          if (msg.track_id === current) {
             setMessages((ms) => (ms.some((m) => m.id === msg.id) ? ms : [...ms, msg]))
-            if (visible) markRead(active)
+            if (visible) markRead(current)
           }
-          if (msg.author_id !== me.id && (msg.track_id !== active || !visible)) {
+          if (msg.author_id !== me.id && (msg.track_id !== current || !visible)) {
             setUnread((u) => ({ ...u, [msg.track_id]: (u[msg.track_id] || 0) + 1 }))
           }
         } else if (payload.eventType === 'UPDATE') {
           const msg = payload.new
           const old = payload.old
           setMessages((ms) => {
-            let next = ms
-            if (old.track_id === active && msg.track_id !== active) {
-              next = ms.filter((m) => m.id !== msg.id)
-            } else if (msg.track_id === active) {
-              next = ms.some((m) => m.id === msg.id)
+            if (old.track_id === current && msg.track_id !== current) return ms.filter((m) => m.id !== msg.id)
+            if (msg.track_id === current) {
+              return ms.some((m) => m.id === msg.id)
                 ? ms.map((m) => (m.id === msg.id ? msg : m))
                 : [...ms, msg].sort((a, b) => a.created_at.localeCompare(b.created_at))
             }
-            return next
+            return ms
           })
         } else if (payload.eventType === 'DELETE') {
           setMessages((ms) => ms.filter((m) => m.id !== payload.old.id))
@@ -171,7 +250,12 @@ export default function Chat({ session }) {
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'tracks' }, (payload) => {
         if (payload.eventType === 'INSERT') {
-          setTracks((ts) => (ts.some((t) => t.id === payload.new.id) ? ts : [payload.new, ...ts]))
+          setTracks((ts) => (ts.some((t) => t.id === payload.new.id) ? ts : [...ts, payload.new]))
+          // Någon kan ha startat en ny chatt med mig
+          setConversations((cs) => {
+            if (!cs.some((c) => c.id === payload.new.conversation_id)) fetchConversations()
+            return cs
+          })
         } else if (payload.eventType === 'UPDATE') {
           setTracks((ts) => ts.map((t) => (t.id === payload.new.id ? payload.new : t)))
         }
@@ -180,7 +264,7 @@ export default function Chat({ session }) {
     return () => {
       supabase.removeChannel(channel)
     }
-  }, [me.id, markRead])
+  }, [me.id, markRead, fetchConversations])
 
   // Markera läst när man kommer tillbaka till fliken
   useEffect(() => {
@@ -191,22 +275,23 @@ export default function Chat({ session }) {
     return () => document.removeEventListener('visibilitychange', onVisible)
   }, [markRead])
 
-  // Titel i fliken visar totala olästa
+  // Titel i webbläsarfliken visar totala olästa
   const totalUnread = Object.values(unread).reduce((a, b) => a + b, 0)
   useEffect(() => {
     document.title = totalUnread ? `(${totalUnread}) Spår` : 'Spår'
   }, [totalUnread])
 
   // ---------- Åtgärder ----------
-  async function createTrack(title, emoji) {
+  async function createTrack(title) {
+    if (!conv) return
     const { data, error } = await supabase
       .from('tracks')
-      .insert({ title, emoji: emoji || null })
+      .insert({ title, conversation_id: conv.id })
       .select()
       .single()
     if (error) return alertError(error)
-    setTracks((ts) => (ts.some((t) => t.id === data.id) ? ts : [data, ...ts]))
-    selectTrack(data.id)
+    setTracks((ts) => (ts.some((t) => t.id === data.id) ? ts : [...ts, data]))
+    setActiveId(data.id)
   }
 
   async function updateTrack(id, patch) {
@@ -223,7 +308,8 @@ export default function Chat({ session }) {
       .single()
     if (error) return alertError(error)
     setMessages((ms) => (ms.some((m) => m.id === data.id) ? ms : [...ms, data]))
-    if (tracks.find((t) => t.id === activeId)?.archived) updateTrack(activeId, { archived: false })
+    setTracks((ts) => ts.map((t) => (t.id === activeId ? { ...t, last_message_at: data.created_at } : t)))
+    if (active?.archived) updateTrack(activeId, { archived: false })
     markRead(activeId)
   }
 
@@ -240,25 +326,19 @@ export default function Chat({ session }) {
     if (error) alertError(error)
   }
 
-  function selectTrack(id) {
-    setActiveId(id)
+  function selectPerson(email) {
+    if (email !== person) {
+      setActiveId(null)
+      setMessages([])
+      setPerson(email)
+    }
+    setMobileView('chat')
   }
 
   function alertError(error) {
     console.error(error)
     alert('Något gick fel: ' + error.message)
   }
-
-  // ---------- Rendering ----------
-  // Flikarna ligger i en stabil ordning (skapelseordning) så att de inte hoppar runt.
-  const orderedTracks = useMemo(
-    () => [...tracks].sort((a, b) => a.created_at.localeCompare(b.created_at)),
-    [tracks],
-  )
-  const openTracks = orderedTracks.filter((t) => !t.archived)
-  const archivedTracks = orderedTracks.filter((t) => t.archived)
-  const active = tracks.find((t) => t.id === activeId)
-  const tabOrder = active?.archived ? [...openTracks, active] : openTracks
 
   // ---------- Svep mellan spår (mobil) ----------
   const touch = useRef(null)
@@ -287,8 +367,25 @@ export default function Chat({ session }) {
     const next = tabOrder[i + dir]
     if (!next) return
     setSlide(dir > 0 ? 'from-right' : 'from-left')
-    selectTrack(next.id)
+    setActiveId(next.id)
   }
+
+  // ---------- Personlistan ----------
+  const people = useMemo(() => {
+    if (!members) return []
+    return members
+      .filter((m) => m.email !== myEmail)
+      .map((m) => {
+        const c = conversations.find((x) => partnerOf(x, myEmail) === m.email)
+        const ts = c ? tracks.filter((t) => t.conversation_id === c.id) : []
+        const lastAt = ts.reduce((max, t) => (t.last_message_at > max ? t.last_message_at : max), '')
+        const unreadCount = ts.reduce((n, t) => n + (unread[t.id] || 0), 0)
+        return { ...m, lastAt, unreadCount, trackCount: ts.filter((t) => !t.archived).length }
+      })
+      .sort((a, b) => b.lastAt.localeCompare(a.lastAt) || a.display_name.localeCompare(b.display_name, 'sv'))
+  }, [members, conversations, tracks, unread, myEmail])
+
+  const unreadElsewhere = people.filter((p) => p.email !== person).reduce((n, p) => n + p.unreadCount, 0)
 
   if (members === null) return <div className="center-screen muted">Laddar…</div>
 
@@ -308,52 +405,108 @@ export default function Chat({ session }) {
   }
 
   return (
-    <div className="app">
-      <Header
-        otherName={other?.display_name}
-        tabOrder={tabOrder}
-        archivedTracks={archivedTracks}
-        active={active}
-        unread={unread}
-        onStep={step}
-        onSelect={selectTrack}
-        onCreate={createTrack}
-        onUpdate={updateTrack}
-      />
+    <div className={`app view-${mobileView}`}>
+      <aside className="sidebar">
+        <header className="sidebar-header">
+          <div className="logo">
+            <span className="logo-mark" />
+            <h1>Spår</h1>
+          </div>
+          <button className="ghost small" onClick={() => supabase.auth.signOut()}>
+            Logga ut
+          </button>
+        </header>
+        <nav className="people">
+          {people.length === 0 && (
+            <p className="muted small empty-people">
+              Inga andra medlemmar än. Lägg till fler i tabellen <code>members</code>.
+            </p>
+          )}
+          {people.map((p) => (
+            <button
+              key={p.email}
+              className={`person ${p.email === person ? 'active' : ''} ${p.unreadCount ? 'has-unread' : ''}`}
+              onClick={() => selectPerson(p.email)}
+            >
+              <span className="avatar" aria-hidden="true">
+                {p.display_name.slice(0, 1).toUpperCase()}
+              </span>
+              <span className="person-text">
+                <span className="person-name">{p.display_name}</span>
+                <span className="person-meta">
+                  {p.trackCount ? `${p.trackCount} spår` : 'Ny chatt'}
+                  {p.lastAt ? ` · ${relative(p.lastAt)}` : ''}
+                </span>
+              </span>
+              {p.unreadCount > 0 && <span className="badge">{p.unreadCount}</span>}
+            </button>
+          ))}
+        </nav>
+      </aside>
 
-      <main
-        className={`conversation ${slide ? 'slide-' + slide : ''}`}
-        onTouchStart={onTouchStart}
-        onTouchEnd={onTouchEnd}
-        onAnimationEnd={() => setSlide(null)}
-      >
-        {active ? (
+      <section className="chat-column">
+        {person ? (
           <>
-            {active.archived && (
-              <div className="archived-banner">
-                Det här spåret är avslutat.{' '}
-                <button className="link" onClick={() => updateTrack(active.id, { archived: false })}>
-                  Öppna igen
-                </button>
-              </div>
-            )}
-            <MessageList
-              messages={messages}
-              loading={loadingMessages}
-              myId={me.id}
-              nameFor={nameFor}
-              tracks={openTracks.filter((t) => t.id !== active.id)}
-              onMove={moveMessage}
-              onDelete={deleteMessage}
+            <Header
+              otherName={nameFor(person)}
+              tabOrder={tabOrder}
+              archivedTracks={archivedTracks}
+              active={active}
+              unread={unread}
+              unreadElsewhere={unreadElsewhere}
+              onBack={() => setMobileView('list')}
+              onStep={step}
+              onSelect={setActiveId}
+              onCreate={createTrack}
+              onUpdate={updateTrack}
             />
-            <Composer key={active.id} trackTitle={active.title} onSend={sendMessage} />
+
+            <main
+              className={`conversation ${slide ? 'slide-' + slide : ''}`}
+              onTouchStart={onTouchStart}
+              onTouchEnd={onTouchEnd}
+              onAnimationEnd={() => setSlide(null)}
+            >
+              {active ? (
+                <>
+                  {active.archived && (
+                    <div className="archived-banner">
+                      Det här spåret är avslutat.{' '}
+                      <button className="link" onClick={() => updateTrack(active.id, { archived: false })}>
+                        Öppna igen
+                      </button>
+                    </div>
+                  )}
+                  <MessageList
+                    messages={messages}
+                    loading={loadingMessages}
+                    myId={me.id}
+                    nameFor={nameFor}
+                    tracks={openTracks.filter((t) => t.id !== active.id)}
+                    onMove={moveMessage}
+                    onDelete={deleteMessage}
+                  />
+                  <Composer key={active.id} trackTitle={active.title} onSend={sendMessage} />
+                </>
+              ) : (
+                <div className="center-screen muted">{opening ? 'Öppnar chatten…' : 'Laddar…'}</div>
+              )}
+            </main>
           </>
         ) : (
-          <div className="center-screen muted">Välj eller skapa ett spår</div>
+          <div className="center-screen muted">Välj någon att chatta med</div>
         )}
-      </main>
+      </section>
     </div>
   )
+}
+
+function relative(iso) {
+  const diff = (Date.now() - new Date(iso).getTime()) / 1000
+  if (diff < 60) return 'nyss'
+  if (diff < 3600) return `${Math.floor(diff / 60)} min`
+  if (diff < 86400) return `${Math.floor(diff / 3600)} h`
+  return new Date(iso).toLocaleDateString('sv-SE', { day: 'numeric', month: 'short' })
 }
 
 // Stänger en meny när man klickar utanför den.
@@ -377,7 +530,19 @@ function useOutsideClose(open, close) {
   return ref
 }
 
-function Header({ otherName, tabOrder, archivedTracks, active, unread, onStep, onSelect, onCreate, onUpdate }) {
+function Header({
+  otherName,
+  tabOrder,
+  archivedTracks,
+  active,
+  unread,
+  unreadElsewhere,
+  onBack,
+  onStep,
+  onSelect,
+  onCreate,
+  onUpdate,
+}) {
   const [menu, setMenu] = useState(null) // null | 'track' | 'new' | 'archived'
   const [renaming, setRenaming] = useState(false)
   const closeMenu = useCallback(() => setMenu(null), [])
@@ -400,10 +565,14 @@ function Header({ otherName, tabOrder, archivedTracks, active, unread, onStep, o
   return (
     <div className="header" ref={menuRef}>
       <header className="topbar">
-        <div className="logo">
-          <span className="logo-mark" />
-          <h1>Spår</h1>
-          {otherName && <span className="muted small">med {otherName}</span>}
+        <div className="chat-with">
+          <button className="icon-btn back-btn" onClick={onBack} aria-label="Alla chattar">
+            ‹{unreadElsewhere > 0 && <span className="dot" />}
+          </button>
+          <span className="avatar small" aria-hidden="true">
+            {(otherName || '?').slice(0, 1).toUpperCase()}
+          </span>
+          <h1>{otherName}</h1>
         </div>
         <div className="topbar-actions">
           <button
@@ -424,9 +593,6 @@ function Header({ otherName, tabOrder, archivedTracks, active, unread, onStep, o
               ⋯{archivedUnread && <span className="dot" />}
             </button>
           )}
-          <button className="ghost small" onClick={() => supabase.auth.signOut()}>
-            Logga ut
-          </button>
         </div>
       </header>
 
